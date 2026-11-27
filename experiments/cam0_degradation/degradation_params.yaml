@@ -1,0 +1,19 @@
+# Degradation parameters (cam00 only). Seed of every random draw = crc32("<seq>|<regime>|<frame>"),
+# where <frame> is the frame index; for occlusion the mask is static inside a block, so its seed uses
+# the block's first frame.
+blur:
+  kernel_length_px: 21      # linear motion kernel
+  angle_deg: 0.0            # fixed angle (0 = horizontal motion)
+occlusion:
+  partial_coverage: 0.55    # target fraction of the image covered (partial blocks, ~50-60%)
+  total_coverage: 0.97      # target fraction covered (total blocks, >= 95%)
+  field_grid: [12, 36]      # low-res random field (rows, cols) that defines the blob shapes
+  field_sigma_px: 25.0      # gaussian smoothing of the upsampled field (blob roundness)
+  edge_sigma_px: 6.0        # soft edge of the mask
+  fill_mean: 22.0           # dark fill (mud / foliage)
+  fill_texture_amp: 5.0     # amplitude of the low-frequency variation of the fill (low texture)
+  fill_texture_sigma_px: 40.0
+noise:                      # low-light: darken, then Poisson (shot) + Gaussian (read) noise, clip to uint8
+  gain: 0.2
+  gamma: 1.8                # dark = 255 * gain * (I/255)^gamma
+  gaussian_sigma: 8.0

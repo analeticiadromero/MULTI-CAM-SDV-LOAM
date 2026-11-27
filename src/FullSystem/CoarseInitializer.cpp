@@ -871,6 +871,10 @@ bool CoarseInitializer::setFirstFromLidar(CalibHessian* HCalib, FrameHessian* ne
 				{
 					int dx = patternP[idx][0];
 					int dy = patternP[idx][1];
+					const int pu = (lvl==0 ? (int)vCloudPixel[i](0, 0) : (int)vCloudPixelLvL[i](0, 0)) + dx;
+					const int pv = (lvl==0 ? (int)vCloudPixel[i](1, 0) : (int)vCloudPixelLvL[i](1, 0)) + dy;
+					if(pu < 0 || pu >= w[lvl] || pv < 0 || pv >= h[lvl])
+						continue;
 					float absgrad = cpt[dx + dy*w[lvl]].tail<2>().squaredNorm();
 					sumGrad2 += absgrad;
 				}

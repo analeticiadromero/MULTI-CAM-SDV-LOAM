@@ -350,6 +350,19 @@ void FullSystem::recordRigPoseSnapshot(double timestamp, int cameraId, const SE3
 	rigPoseSnapshots.push_back(RigPoseSnapshot(timestamp, cameraId, T_WL));
 }
 
+size_t FullSystem::rigPoseSnapshotCount() const
+{
+	return rigPoseSnapshots.size();
+}
+
+bool FullSystem::overwriteRigPoseSnapshot(size_t index, const SE3& T_WL)
+{
+	boost::unique_lock<boost::mutex> lock(trackMutex);
+	if(index >= rigPoseSnapshots.size()) return false;
+	rigPoseSnapshots[index].T_WL = T_WL;
+	return true;
+}
+
 bool FullSystem::alignVisualStateToRigPose(int cameraId, const SE3& T_WL)
 {
 	if(!rigState.hasCamera(cameraId))
@@ -1920,61 +1933,67 @@ void FullSystem::initializeFromInitializer(VisualState& visualState, FrameHessia
 	boost::unique_lock<boost::mutex> lock(mapMutex);
 
 	FrameHessian* firstFrame = visualState.coarseInitializer->firstFrame;
-	firstFrame->idx = visualState.frameHessians.size();
-	visualState.frameHessians.push_back(firstFrame);
-	firstFrame->frameID = visualState.allKeyFramesHistory.size();
-	visualState.allKeyFramesHistory.push_back(firstFrame->shell);
-	visualState.ef->insertFrame(firstFrame, &Hcalib);
-	setPrecalcValues(visualState);
-
-	firstFrame->pointHessians.reserve(wG[0]*hG[0]*0.2f);
-	firstFrame->pointHessiansMarginalized.reserve(wG[0]*hG[0]*0.2f);
-	firstFrame->pointHessiansOut.reserve(wG[0]*hG[0]*0.2f);
-
-	float sumID=1e-5, numID=1e-5;
-	for(int i=0;i<visualState.coarseInitializer->numPoints[0];i++)
+	// Tracking can reject the second frame after this ran; it is then popped and the next
+	// frame calls this again. Insert firstFrame and its points only once.
+	const bool firstFrameInserted = !visualState.frameHessians.empty() && visualState.frameHessians[0] == firstFrame;
+	if(!firstFrameInserted)
 	{
-		sumID += visualState.coarseInitializer->points[0][i].iR;
-		numID++;
-	}
+		firstFrame->idx = visualState.frameHessians.size();
+		visualState.frameHessians.push_back(firstFrame);
+		firstFrame->frameID = visualState.allKeyFramesHistory.size();
+		visualState.allKeyFramesHistory.push_back(firstFrame->shell);
+		visualState.ef->insertFrame(firstFrame, &Hcalib);
+		setPrecalcValues(visualState);
 
-	float keepPercentage = setting_desiredPointDensity / visualState.coarseInitializer->numPoints[0];
+		firstFrame->pointHessians.reserve(wG[0]*hG[0]*0.2f);
+		firstFrame->pointHessiansMarginalized.reserve(wG[0]*hG[0]*0.2f);
+		firstFrame->pointHessiansOut.reserve(wG[0]*hG[0]*0.2f);
 
-    if(!setting_debugout_runquiet)
-        printf("Initialization: keep %.1f%% (need %d, have %d)!\n", 100*keepPercentage,
-                (int)(setting_desiredPointDensity), visualState.coarseInitializer->numPoints[0] );
-
-	for(int i=0;i<visualState.coarseInitializer->numPoints[0];i++)
-	{
-		if(rand()/(float)RAND_MAX > keepPercentage) continue;
-
-		Pnt* point = visualState.coarseInitializer->points[0]+i;
-		ImmaturePoint* pt = new ImmaturePoint(point->u+0.5f,point->v+0.5f,firstFrame,point->my_type, &Hcalib);
-
-		if(point->isFromSensor == true)
+		float sumID=1e-5, numID=1e-5;
+		for(int i=0;i<visualState.coarseInitializer->numPoints[0];i++)
 		{
-			pt->idepth_min = 1 / point->mdepth;
-        	pt->idepth_max = 1 / point->mdepth;
+			sumID += visualState.coarseInitializer->points[0][i].iR;
+			numID++;
 		}
 
-		if(!std::isfinite(pt->energyTH)) { delete pt; continue; }
+		float keepPercentage = setting_desiredPointDensity / visualState.coarseInitializer->numPoints[0];
 
-		PointHessian* ph = new PointHessian(pt, &Hcalib);
-		delete pt;
-		if(!std::isfinite(ph->energyTH)) {delete ph; continue;}
+	    if(!setting_debugout_runquiet)
+	        printf("Initialization: keep %.1f%% (need %d, have %d)!\n", 100*keepPercentage,
+	                (int)(setting_desiredPointDensity), visualState.coarseInitializer->numPoints[0] );
 
-		ph->setIdepthScaled(point->midepth);
-		ph->setIdepthZero(point->midepth);
-		ph->hasDepthPrior=true;
-		ph->setPointStatus(PointHessian::ACTIVE);
+		for(int i=0;i<visualState.coarseInitializer->numPoints[0];i++)
+		{
+			if(rand()/(float)RAND_MAX > keepPercentage) continue;
 
-		if(point->isFromSensor == true)
-			ph->isFromSensor = true;
-		else
-			ph->isFromSensor = false;
+			Pnt* point = visualState.coarseInitializer->points[0]+i;
+			ImmaturePoint* pt = new ImmaturePoint(point->u+0.5f,point->v+0.5f,firstFrame,point->my_type, &Hcalib);
 
-		firstFrame->pointHessians.push_back(ph);
-		visualState.ef->insertPoint(ph);
+			if(point->isFromSensor == true)
+			{
+				pt->idepth_min = 1 / point->mdepth;
+	        	pt->idepth_max = 1 / point->mdepth;
+			}
+
+			if(!std::isfinite(pt->energyTH)) { delete pt; continue; }
+
+			PointHessian* ph = new PointHessian(pt, &Hcalib);
+			delete pt;
+			if(!std::isfinite(ph->energyTH)) {delete ph; continue;}
+
+			ph->setIdepthScaled(point->midepth);
+			ph->setIdepthZero(point->midepth);
+			ph->hasDepthPrior=true;
+			ph->setPointStatus(PointHessian::ACTIVE);
+
+			if(point->isFromSensor == true)
+				ph->isFromSensor = true;
+			else
+				ph->isFromSensor = false;
+
+			firstFrame->pointHessians.push_back(ph);
+			visualState.ef->insertPoint(ph);
+		}
 	}
 
 	SE3 firstToNew = visualState.coarseInitializer->thisToNext;

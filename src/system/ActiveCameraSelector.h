@@ -99,7 +99,8 @@ inline CameraSelectionScore scoreCameraCandidate(
 	double maxSyncError,
 	double minImageStddev,
 	double minImageGradientMean,
-	double minImageLaplacianVariance)
+	double minImageLaplacianVariance,
+	double imageQualityScoreWeight = 1.0)
 {
 	CameraSelectionScore result;
 	result.syncError = std::fabs(candidate.imageTimestamp - candidate.lidarProjection.lidarTimestamp);
@@ -133,9 +134,9 @@ inline CameraSelectionScore scoreCameraCandidate(
 
 	result.score += std::min(result.activeKeyframes, 8) * 150.0;
 	result.score += std::min(result.totalFrames, 40) * 15.0;
-	result.score += std::min(result.imageStddev, 80.0) * 3.0;
-	result.score += std::min(result.imageGradientMean, 50.0) * 6.0;
-	result.score += std::min(std::log1p(result.imageLaplacianVariance), 10.0) * 60.0;
+	result.score += imageQualityScoreWeight * (std::min(result.imageStddev, 80.0) * 3.0);
+	result.score += imageQualityScoreWeight * (std::min(result.imageGradientMean, 50.0) * 6.0);
+	result.score += imageQualityScoreWeight * (std::min(std::log1p(result.imageLaplacianVariance), 10.0) * 60.0);
 
 	if(std::isfinite(result.trackingRmse))
 	{

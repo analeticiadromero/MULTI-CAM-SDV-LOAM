@@ -1,4 +1,5 @@
 #include <thread>
+#include <chrono>
 #include <locale.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -85,10 +86,12 @@ double maxCoarseTrackingRMSE = 12.0;
 double minCameraImageStddev = 3.0;
 double minCameraImageGradientMean = 1.0;
 double minCameraImageLaplacianVariance = 20.0;
+double imageQualityScoreWeight = 1.0;
 double cameraSwitchScoreMargin = 1000.0;
 int cameraSwitchConsecutiveFrames = 5;
 double cameraSwitchMinInterval = 0.50;
 double cameraResetSwitchCooldown = 1.00;
+int maxConsecutiveRejectedFramesBeforeReset = 0;  // 0 = disabled
 int minFallbackWarmupFrames = 4;
 int minFallbackKeyframes = 1;
 double maxFallbackReadyRMSE = 8.0;
@@ -115,15 +118,28 @@ int fallbackCameraRecoveryMinLidarPoints = 300;
 double officialCameraMissingSwitchDelay = 0.20;
 double maxFallbackCameraTimestampLag = 0.20;
 int trackingCameraId = -1;
+int initialCameraId = -1;   // preferred official camera at startup; -1 = highest score (original behavior)
 int officialCameraId = -1;
 double lastOfficialFrameTimestamp = -1.0;
 double lastCameraSwitchTimestamp = -1.0;
 int pendingSwitchCameraId = -1;
 int pendingSwitchCount = 0;
+int pendingSwitchStartId = -1;
+int cameraHandoverAnchorLookback = -1;      // -1 = disabled (current behavior)
+bool cameraHandoverRewriteSnapshots = false;
+struct OfficialFrameRecord
+{
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+    int frameId;
+    SE3 T_WL;
+    size_t snapshotIndex;
+};
+std::deque<OfficialFrameRecord, Eigen::aligned_allocator<OfficialFrameRecord> > recentOfficialFrames;
 bool pendingPostSwitchRigAlignment = false;
 int pendingPostSwitchCameraId = -1;
 SE3 pendingPostSwitchRigPose;
 std::map<int, double> lastCameraResetTimestampByCamera;
+std::map<int, int> consecutiveRejectedFramesByCamera;
 std::map<int, double> quarantinedFallbackCameraSinceByCamera;
 std::map<int, int> fallbackCameraRecoveryGoodFramesByCamera;
 int cameraEligibilityWarmupFrames = 30;
@@ -140,6 +156,7 @@ std::map<int, double> lastEnqueuedImageTimestampByCamera;
 std::map<int, double> lastReceivedLidarTimestampByCamera;
 std::map<int, double> lastEnqueuedLidarTimestampByCamera;
 std::ofstream cameraScoreLogFile;
+std::ofstream selectionLogFile;
 
 ImageFolderReader* reader = NULL;
 std::vector<ImageFolderReader*> cameraReaders;
@@ -153,6 +170,47 @@ int currentId = 0;
 constexpr int kResultSaveIntervalFrames = 50;
 struct timeval tv_start;
 clock_t started;
+
+// Rig pose for the switch rebuilt from the fallback camera's own motion since an anchor frame taken
+// before the official camera started to degrade, so the poses tracked on the degraded camera during
+// the switch delay are not inherited.
+bool computeAnchoredHandoverRigPose(int fallbackCameraId, SE3* T_WL)
+{
+    if(cameraHandoverAnchorLookback < 0 || pendingSwitchStartId < 0 || fullSystem == NULL) return false;
+    const int anchorId = pendingSwitchStartId - 1 - cameraHandoverAnchorLookback;
+    const OfficialFrameRecord* anchor = 0;
+    for(size_t i = 0; i < recentOfficialFrames.size(); ++i)
+        if(recentOfficialFrames[i].frameId == anchorId) anchor = &recentOfficialFrames[i];
+    if(anchor == 0) return false;
+
+    std::map<int, const sdv_loam::FrameShell*> shells;  // fallback poses from anchor to now, by frame id
+    const sdv_loam::VisualState& st = fullSystem->getVisualState(fallbackCameraId);
+    for(std::vector<sdv_loam::FrameShell*>::const_reverse_iterator it = st.allFrameHistory.rbegin();
+        it != st.allFrameHistory.rend();
+        ++it)
+    {
+        if(*it == 0 || !(*it)->poseValid) continue;
+        if((*it)->incoming_id < anchorId) break;
+        shells[(*it)->incoming_id] = *it;
+    }
+    if(shells.count(anchorId) == 0 || shells.rbegin()->first != currentId - 1) return false;
+
+    const SE3 toRig = anchor->T_WL *
+        fullSystem->getRigPoseForCameraPose(fallbackCameraId, shells[anchorId]->getT_WC()).inverse();
+    *T_WL = toRig * fullSystem->getRigPoseForCameraPose(fallbackCameraId, shells.rbegin()->second->getT_WC());
+    if(cameraHandoverRewriteSnapshots)
+    {
+        for(size_t i = 0; i < recentOfficialFrames.size(); ++i)
+        {
+            const OfficialFrameRecord& r = recentOfficialFrames[i];
+            if(r.frameId > anchorId && shells.count(r.frameId) > 0)
+                fullSystem->overwriteRigPoseSnapshot(
+                    r.snapshotIndex,
+                    toRig * fullSystem->getRigPoseForCameraPose(fallbackCameraId, shells[r.frameId]->getT_WC()));
+        }
+    }
+    return true;
+}
 double sInitializerOffset=0;
 
 static void segfaultHandler(int signal)
@@ -595,6 +653,29 @@ static void updateCameraTrackingStats(int cameraId, size_t frameHistorySizeBefor
     pushBounded(stats.poseJumpWindow, poseJump ? 1 : 0, trackingStatsWindowSize);
 }
 
+// Reinitialize (from LiDAR, anchored at the current rig pose) the visual state of a
+// camera whose tracking rejected N consecutive frames without flagging isLost.
+static void resetCameraIfTrackingStuck(int cameraId, size_t frameHistorySizeBefore, double timestamp)
+{
+    if(maxConsecutiveRejectedFramesBeforeReset <= 0 || fullSystem == NULL)
+        return;
+
+    const sdv_loam::VisualState& state = fullSystem->getVisualState(cameraId);
+    int& rejected = consecutiveRejectedFramesByCamera[cameraId];
+    const bool accepted = state.allFrameHistory.size() > frameHistorySizeBefore;
+    rejected = (!state.initialized || accepted) ? 0 : rejected + 1;
+    if(rejected < maxConsecutiveRejectedFramesBeforeReset)
+        return;
+
+    printf("camera %d tracking stuck (%d consecutive rejected frames); reinitializing visual state.\n",
+           cameraId,
+           rejected);
+    fullSystem->resetVisualStateForCamera(cameraId, fullSystem->getRigPose());
+    rejected = 0;
+    lastCameraResetTimestampByCamera[cameraId] = timestamp;
+    cameraTrackingStatsByCamera.erase(cameraId);
+}
+
 static bool cameraPassesRecoveryImageGate(const sdv_loam::CameraSelectionScore& score)
 {
     return score.valid &&
@@ -843,6 +924,52 @@ static void writeCameraScoreLog(
             << "\n";
     }
     cameraScoreLogFile.flush();
+}
+
+static void writeSelectionLog(
+    int frameIdx,
+    double frameTimestamp,
+    int activeCameraId,
+    const std::map<int, sdv_loam::CameraSelectionScore>& scoresByCamera,
+    bool switched,
+    double selectionMs,
+    double pipelineMs)
+{
+    if(resultPath.empty())
+        return;
+
+    const std::vector<int> cameraIds = getConfiguredCameraIds();
+    if(!selectionLogFile.is_open())
+    {
+        const std::string path = withSuffixAndExtensionLocal(resultPath, "_selection", ".csv");
+        selectionLogFile.open(path.c_str());
+        if(!selectionLogFile.is_open())
+        {
+            printf("warning: could not open selection log at %s\n", path.c_str());
+            return;
+        }
+
+        selectionLogFile << "frame_idx,timestamp,active_cam";
+        for(int cameraId : cameraIds)
+            selectionLogFile << ",score_cam" << cameraId;
+        selectionLogFile << ",switch,t_selection_ms,t_pipeline_ms\n";
+        printf("selection log: %s\n", path.c_str());
+    }
+
+    selectionLogFile << std::fixed << std::setprecision(9)
+        << frameIdx << "," << frameTimestamp << "," << activeCameraId;
+    selectionLogFile << std::setprecision(3);
+    for(int cameraId : cameraIds)
+    {
+        const std::map<int, sdv_loam::CameraSelectionScore>::const_iterator scoreIt = scoresByCamera.find(cameraId);
+        selectionLogFile << ",";
+        if(scoreIt != scoresByCamera.end() && scoreIt->second.valid)
+            selectionLogFile << scoreIt->second.score;
+        else
+            selectionLogFile << "nan";
+    }
+    selectionLogFile << "," << (switched ? 1 : 0) << "," << selectionMs << "," << pipelineMs << "\n";
+    selectionLogFile.flush();
 }
 
 static double getCameraTimeOffset(int cameraId)
@@ -1379,6 +1506,13 @@ void parseArgument(ros::NodeHandle &n)
 		printf("tracking visual core with camera %d!\n", trackingCameraId);
 	}
 
+	int initialCameraId_msg;
+	if(n.getParam("initialCameraId", initialCameraId_msg))
+	{
+		initialCameraId = initialCameraId_msg;
+		printf("initial official camera preference %d!\n", initialCameraId);
+	}
+
 	double maxCameraLidarSyncError_msg;
 	if(n.getParam("maxCameraLidarSyncError", maxCameraLidarSyncError_msg))
 	{
@@ -1414,6 +1548,13 @@ void parseArgument(ros::NodeHandle &n)
 		printf("min camera image laplacian variance %f!\n", minCameraImageLaplacianVariance);
 	}
 
+	double imageQualityScoreWeight_msg;
+	if(n.getParam("imageQualityScoreWeight", imageQualityScoreWeight_msg))
+	{
+		imageQualityScoreWeight = imageQualityScoreWeight_msg;
+		printf("image quality score weight %f!\n", imageQualityScoreWeight);
+	}
+
 	double cameraSwitchScoreMargin_msg;
 	if(n.getParam("cameraSwitchScoreMargin", cameraSwitchScoreMargin_msg))
 	{
@@ -1435,11 +1576,32 @@ void parseArgument(ros::NodeHandle &n)
 		printf("camera switch min interval %f seconds!\n", cameraSwitchMinInterval);
 	}
 
+	int cameraHandoverAnchorLookback_msg;
+	if(n.getParam("cameraHandoverAnchorLookback", cameraHandoverAnchorLookback_msg))
+	{
+		cameraHandoverAnchorLookback = cameraHandoverAnchorLookback_msg;
+		printf("camera handover anchor lookback %d!\n", cameraHandoverAnchorLookback);
+	}
+
+	int cameraHandoverRewriteSnapshots_msg;
+	if(n.getParam("cameraHandoverRewriteSnapshots", cameraHandoverRewriteSnapshots_msg))
+	{
+		cameraHandoverRewriteSnapshots = cameraHandoverRewriteSnapshots_msg != 0;
+		printf("camera handover rewrite snapshots %d!\n", cameraHandoverRewriteSnapshots ? 1 : 0);
+	}
+
 	double cameraResetSwitchCooldown_msg;
 	if(n.getParam("cameraResetSwitchCooldown", cameraResetSwitchCooldown_msg))
 	{
 		cameraResetSwitchCooldown = cameraResetSwitchCooldown_msg;
 		printf("camera reset switch cooldown %f seconds!\n", cameraResetSwitchCooldown);
+	}
+
+	int maxConsecutiveRejectedFramesBeforeReset_msg;
+	if(n.getParam("maxConsecutiveRejectedFramesBeforeReset", maxConsecutiveRejectedFramesBeforeReset_msg))
+	{
+		maxConsecutiveRejectedFramesBeforeReset = maxConsecutiveRejectedFramesBeforeReset_msg;
+		printf("max consecutive rejected frames before reset %d!\n", maxConsecutiveRejectedFramesBeforeReset);
 	}
 
 	int cameraEligibilityWarmupFrames_msg;
@@ -1874,6 +2036,9 @@ void process()
 		return;
     }
 
+    const std::chrono::steady_clock::time_point processStart = std::chrono::steady_clock::now();
+    bool switchedThisFrame = false;
+
     std::vector<sdv_loam::CameraFrameInput> candidates = buildCurrentCameraCandidates();
     std::vector<int> invalidQualityCameraIds;
     std::set<int> invalidQualityCameraSet;
@@ -1888,7 +2053,8 @@ void process()
                 maxCameraLidarSyncError,
                 minCameraImageStddev,
                 minCameraImageGradientMean,
-                minCameraImageLaplacianVariance);
+                minCameraImageLaplacianVariance,
+                imageQualityScoreWeight);
 
         if(candidate.cameraId == candidate.lidarProjection.cameraId &&
            fabs(candidate.imageTimestamp - candidate.lidarProjection.lidarTimestamp) <= maxCameraLidarSyncError &&
@@ -1930,7 +2096,8 @@ void process()
                 maxCameraLidarSyncError,
                 minCameraImageStddev,
                 minCameraImageGradientMean,
-                minCameraImageLaplacianVariance);
+                minCameraImageLaplacianVariance,
+                imageQualityScoreWeight);
 
         if(score.valid)
         {
@@ -1946,9 +2113,10 @@ void process()
     const sdv_loam::CameraFrameInput* selectedInput = 0;
     if(officialCameraId < 0)
     {
-        if(trackingCameraId >= 0 && validCandidatesByCamera.count(trackingCameraId) > 0)
+        const int startCameraId = trackingCameraId >= 0 ? trackingCameraId : initialCameraId;
+        if(startCameraId >= 0 && validCandidatesByCamera.count(startCameraId) > 0)
         {
-            officialCameraId = trackingCameraId;
+            officialCameraId = startCameraId;
             selectedInput = validCandidatesByCamera[officialCameraId];
             printf("official tracking camera initialized with camera %d.\n", officialCameraId);
         }
@@ -2081,6 +2249,7 @@ void process()
                 shouldSwitch = true;
                 pendingSwitchCameraId = -1;
                 pendingSwitchCount = 0;
+                pendingSwitchStartId = currentId;
             }
             else
             {
@@ -2090,6 +2259,7 @@ void process()
                 {
                     pendingSwitchCameraId = fallbackCameraId;
                     pendingSwitchCount = 1;
+                    pendingSwitchStartId = currentId;
                 }
 
                 shouldSwitch = pendingSwitchCount >= std::max(1, cameraSwitchConsecutiveFrames);
@@ -2133,7 +2303,25 @@ void process()
                    latestCandidateTimestamp >= 0.0 && fallbackTimestamp >= 0.0 ? latestCandidateTimestamp - fallbackTimestamp : -1.0,
                    pendingSwitchCount,
                    std::max(1, cameraSwitchConsecutiveFrames));
-            const SE3 preservedRigPose = fullSystem->getRigPose();
+            SE3 preservedRigPose = fullSystem->getRigPose();
+            SE3 anchoredRigPose;
+            if(computeAnchoredHandoverRigPose(fallbackCameraId, &anchoredRigPose))
+            {
+                const SE3 d = preservedRigPose.inverse() * anchoredRigPose;
+                printf("anchored handover camera=%d frame=%d anchor=%d correction t=%.3f m r=%.2f deg.\n",
+                       fallbackCameraId,
+                       currentId,
+                       pendingSwitchStartId - 1 - cameraHandoverAnchorLookback,
+                       d.translation().norm(),
+                       d.so3().log().norm() * 180.0 / M_PI);
+                preservedRigPose = anchoredRigPose;
+            }
+            else if(cameraHandoverAnchorLookback >= 0)
+            {
+                printf("anchored handover unavailable camera=%d frame=%d; using current rig pose.\n",
+                       fallbackCameraId,
+                       currentId);
+            }
             const bool alignedFallback = fullSystem->alignVisualStateToRigPose(fallbackCameraId, preservedRigPose);
             if(!alignedFallback)
             {
@@ -2145,6 +2333,7 @@ void process()
             {
                 officialCameraId = fallbackCameraId;
                 selectedInput = validCandidatesByCamera[fallbackCameraId];
+                switchedThisFrame = true;
                 lastCameraSwitchTimestamp = latestCandidateTimestamp;
                 pendingSwitchCameraId = -1;
                 pendingSwitchCount = 0;
@@ -2154,6 +2343,8 @@ void process()
             }
         }
     }
+
+    const std::chrono::steady_clock::time_point selectionEnd = std::chrono::steady_clock::now();
 
     double latestCandidateTimestampForLog = -1.0;
     for(size_t i = 0; i < candidates.size(); ++i)
@@ -2203,6 +2394,7 @@ void process()
                     warmupScore),
                 false);
             updateCameraTrackingStats(warmupInput.cameraId, warmupHistorySizeBefore);
+            resetCameraIfTrackingStuck(warmupInput.cameraId, warmupHistorySizeBefore, warmupInput.imageTimestamp);
             std::map<int, sdv_loam::CameraSelectionScore>::const_iterator warmupScoreIt =
                 validScoresByCamera.find(warmupInput.cameraId);
             if(warmupScoreIt != validScoresByCamera.end())
@@ -2289,6 +2481,7 @@ void process()
                 warmupScore),
             false);
         updateCameraTrackingStats(warmupInput.cameraId, warmupHistorySizeBefore);
+        resetCameraIfTrackingStuck(warmupInput.cameraId, warmupHistorySizeBefore, warmupInput.imageTimestamp);
         std::map<int, sdv_loam::CameraSelectionScore>::const_iterator warmupScoreIt =
             validScoresByCamera.find(warmupInput.cameraId);
         if(warmupScoreIt != validScoresByCamera.end())
@@ -2323,6 +2516,7 @@ void process()
                 input.lidarProjection,
                 inputScore));
         updateCameraTrackingStats(input.cameraId, inputHistorySizeBefore);
+        resetCameraIfTrackingStuck(input.cameraId, inputHistorySizeBefore, input.imageTimestamp);
         if(pendingPostSwitchRigAlignment && input.cameraId == pendingPostSwitchCameraId)
         {
             const SE3 trackedRigPose = fullSystem->getRigPose();
@@ -2347,6 +2541,13 @@ void process()
             pendingPostSwitchCameraId = -1;
         }
         fullSystem->recordRigPoseSnapshot(input.lidarProjection.lidarTimestamp, input.cameraId);
+        OfficialFrameRecord rec;
+        rec.frameId = currentId;
+        rec.T_WL = fullSystem->getRigPose();
+        rec.snapshotIndex = fullSystem->rigPoseSnapshotCount() - 1;
+        recentOfficialFrames.push_back(rec);
+        while(recentOfficialFrames.size() > 64)
+            recentOfficialFrames.pop_front();
     }
     lastOfficialFrameTimestamp = input.imageTimestamp;
 
@@ -2359,6 +2560,16 @@ void process()
             fullSystem->popQueuedCameraCandidate(*it);
     }
     dropStaleCameraCandidatesExcept(input.cameraId, input.imageTimestamp);
+
+    const std::chrono::steady_clock::time_point pipelineEnd = std::chrono::steady_clock::now();
+    writeSelectionLog(
+        currentId - 1,
+        input.imageTimestamp,
+        input.cameraId,
+        allScoresByCamera,
+        switchedThisFrame,
+        std::chrono::duration<double, std::milli>(selectionEnd - processStart).count(),
+        std::chrono::duration<double, std::milli>(pipelineEnd - processStart).count());
 
     if(currentId % kResultSaveIntervalFrames == 0 && !resultPath.empty())
         fullSystem->printResult(resultPath);
@@ -2391,6 +2602,7 @@ void process()
             pendingSwitchCameraId = -1;
             pendingSwitchCount = 0;
             lastCameraResetTimestampByCamera.clear();
+            consecutiveRejectedFramesByCamera.clear();
             quarantinedFallbackCameraSinceByCamera.clear();
             fallbackCameraRecoveryGoodFramesByCamera.clear();
             cameraEligibilityStatsByCamera.clear();

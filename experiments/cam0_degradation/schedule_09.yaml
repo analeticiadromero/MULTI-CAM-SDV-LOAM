@@ -1,0 +1,12 @@
+# Degradation schedule for KITTI 09 — single camera (cam00 = /image_left only).
+# Same schedule for the 3 regimes (blur, occlusion, noise). Frame indices are inclusive,
+# counted in /image_left message order of /mnt/e/ANA/KITTI/09_oficial/09.bag.
+# Rules: blocks 30-50 frames (3-5 s @10 Hz), healthy gap 100-150 frames, no degradation in the
+# first 30 s (300 frames), last block ends >= 15 s (150 frames) before the end of the sequence.
+sequence: "09"
+expected_frames: 1591
+camera_topic: /image_left
+blocks:
+  - {id: 1, start: 300, end: 339, occlusion: partial}
+  - {id: 2, start: 470, end: 519, occlusion: total}
+  - {id: 3, start: 630, end: 659, occlusion: partial}

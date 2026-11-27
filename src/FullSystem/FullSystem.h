@@ -490,5 +490,7 @@ public:
 	void recordRigPoseSnapshot(double timestamp, int cameraId, const SE3& T_WL);
 	bool alignVisualStateToRigPose(int cameraId, const SE3& T_WL);
 	bool resetVisualStateForCamera(int cameraId, const SE3& T_WL);
+	size_t rigPoseSnapshotCount() const;
+	bool overwriteRigPoseSnapshot(size_t index, const SE3& T_WL);
 };
 }

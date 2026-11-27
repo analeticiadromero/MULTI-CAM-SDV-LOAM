@@ -1,0 +1,106 @@
+<launch>
+
+    <!-- Defaults reproduce run_kitti_09_multicam.launch (full configuration).
+         Ablation variants override these args; selector logic is unchanged. -->
+    <arg name="resultPath" default="$(find sdv_loam)/output/kitti-09_ablation/traj.txt" />
+
+    <arg name="trackingCameraId" default="-1" />
+    <!-- preferred official camera at startup: -1 = highest score (original behavior) -->
+    <arg name="initialCameraId" default="-1" />
+    <arg name="maxCameraLidarSyncError" default="0.03" />
+    <arg name="maxCoarseTrackingRMSE" default="12.0" />
+
+    <!-- image quality metrics -->
+    <arg name="imageQualityScoreWeight" default="1.0" />
+    <arg name="minCameraImageStddev" default="3.0" />
+    <arg name="minCameraImageGradientMean" default="1.0" />
+    <arg name="minCameraImageLaplacianVariance" default="20.0" />
+    <arg name="fallbackCameraRecoveryMinImageStddev" default="40.0" />
+    <arg name="fallbackCameraRecoveryMinGradientMean" default="15.0" />
+
+    <!-- temporal confidence -->
+    <arg name="useRobustTrackingPolicy" default="1" />
+    <arg name="trackingStatsWindowSize" default="20" />
+    <arg name="trackingConfidenceScoreWeight" default="1200.0" />
+    <arg name="trackingInstabilityPenaltyWeight" default="800.0" />
+
+    <!-- eligibility (EMA) -->
+    <arg name="cameraEligibilityWarmupFrames" default="30" />
+
+    <!-- hysteresis -->
+    <arg name="cameraSwitchScoreMargin" default="1000.0" />
+    <arg name="cameraSwitchConsecutiveFrames" default="3" />
+    <arg name="cameraSwitchMinInterval" default="0.50" />
+    <arg name="maxConsecutiveRejectedFramesBeforeReset" default="10" />
+    <!-- anchored handover: -1 = disabled (original behavior) -->
+    <arg name="cameraHandoverAnchorLookback" default="-1" />
+    <arg name="cameraHandoverRewriteSnapshots" default="0" />
+
+    <arg name="fallbackCameraQuarantineMinDuration" default="1.0" />
+    <arg name="fallbackCameraRecoveryStableFrames" default="12" />
+    <arg name="minFallbackWarmupFrames" default="4" />
+    <arg name="minFallbackKeyframes" default="1" />
+    <arg name="officialCameraMissingSwitchDelay" default="0.20" />
+
+    <arg name="nogui" default="1" />
+    <arg name="quiet" default="1" />
+
+    <!--- sdv_loam -->
+    <node pkg="sdv_loam" type="sdv_loam" name="sdv_loam" output="screen"/>
+
+    <!--- Parameter List -->
+    <rosparam param="imgTopics">
+    - /image_left
+    - /image_right
+    </rosparam>
+    <param name="lidarTopic" type="string" value="/kitti/velo/pointcloud" />
+    <rosparam param="calib" subst_value="true">
+    - $(find sdv_loam)/calib/KITTI/09.txt
+    - $(find sdv_loam)/calib/KITTI/09.txt
+    </rosparam>
+    <rosparam param="pathSensorPrameters" subst_value="true">
+    - $(find sdv_loam)/sensor/09.txt
+    - $(find sdv_loam)/sensor/09_cam1.txt
+    </rosparam>
+    <param name="resultPath" type="string" value="$(arg resultPath)" />
+
+    <param name="trackingCameraId" type="int" value="$(arg trackingCameraId)" />
+    <param name="initialCameraId" type="int" value="$(arg initialCameraId)" />
+    <param name="maxCameraLidarSyncError" type="double" value="$(arg maxCameraLidarSyncError)" />
+    <param name="maxCoarseTrackingRMSE" type="double" value="$(arg maxCoarseTrackingRMSE)" />
+
+    <param name="imageQualityScoreWeight" type="double" value="$(arg imageQualityScoreWeight)" />
+    <param name="minCameraImageStddev" type="double" value="$(arg minCameraImageStddev)" />
+    <param name="minCameraImageGradientMean" type="double" value="$(arg minCameraImageGradientMean)" />
+    <param name="minCameraImageLaplacianVariance" type="double" value="$(arg minCameraImageLaplacianVariance)" />
+    <param name="fallbackCameraRecoveryMinImageStddev" type="double" value="$(arg fallbackCameraRecoveryMinImageStddev)" />
+    <param name="fallbackCameraRecoveryMinGradientMean" type="double" value="$(arg fallbackCameraRecoveryMinGradientMean)" />
+
+    <param name="useRobustTrackingPolicy" type="int" value="$(arg useRobustTrackingPolicy)" />
+    <param name="trackingStatsWindowSize" type="int" value="$(arg trackingStatsWindowSize)" />
+    <param name="trackingConfidenceScoreWeight" type="double" value="$(arg trackingConfidenceScoreWeight)" />
+    <param name="trackingInstabilityPenaltyWeight" type="double" value="$(arg trackingInstabilityPenaltyWeight)" />
+
+    <param name="cameraEligibilityWarmupFrames" type="int" value="$(arg cameraEligibilityWarmupFrames)" />
+
+    <param name="cameraSwitchScoreMargin" type="double" value="$(arg cameraSwitchScoreMargin)" />
+    <param name="cameraSwitchConsecutiveFrames" type="int" value="$(arg cameraSwitchConsecutiveFrames)" />
+    <param name="cameraSwitchMinInterval" type="double" value="$(arg cameraSwitchMinInterval)" />
+    <param name="maxConsecutiveRejectedFramesBeforeReset" type="int" value="$(arg maxConsecutiveRejectedFramesBeforeReset)" />
+    <param name="cameraHandoverAnchorLookback" type="int" value="$(arg cameraHandoverAnchorLookback)" />
+    <param name="cameraHandoverRewriteSnapshots" type="int" value="$(arg cameraHandoverRewriteSnapshots)" />
+
+    <param name="fallbackCameraQuarantineMinDuration" type="double" value="$(arg fallbackCameraQuarantineMinDuration)" />
+    <param name="fallbackCameraRecoveryStableFrames" type="int" value="$(arg fallbackCameraRecoveryStableFrames)" />
+    <param name="minFallbackWarmupFrames" type="int" value="$(arg minFallbackWarmupFrames)" />
+    <param name="minFallbackKeyframes" type="int" value="$(arg minFallbackKeyframes)" />
+    <param name="officialCameraMissingSwitchDelay" type="double" value="$(arg officialCameraMissingSwitchDelay)" />
+    <rosparam param="cameraTimeOffsets">
+    - 0.0
+    - 0.0
+    </rosparam>
+    <param name="mode" type="int" value="1" />
+    <param name="nogui" type="int" value="$(arg nogui)" />
+    <param name="quiet" type="int" value="$(arg quiet)" />
+
+</launch>
