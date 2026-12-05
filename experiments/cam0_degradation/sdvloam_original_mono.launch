@@ -1,0 +1,16 @@
+<launch>
+    <!-- Original SDV-LOAM (ZikangYuan/SDV-LOAM @ 0e6d378), monocular; only paths/topics are args. -->
+    <arg name="imgTopic" default="/image_left" />
+    <arg name="calib" />
+    <arg name="sensor" />
+    <arg name="resultPath" />
+    <node pkg="sdv_loam" type="sdv_loam" name="sdv_loam" output="screen"/>
+    <param name="imgTopic" type="string" value="$(arg imgTopic)" />
+    <param name="lidarTopic" type="string" value="/kitti/velo/pointcloud" />
+    <param name="calib" type="string" value="$(arg calib)" />
+    <param name="pathSensorPrameter" type="string" value="$(arg sensor)" />
+    <param name="resultPath" type="string" value="$(arg resultPath)" />
+    <param name="mode" type="int" value="1" />
+    <param name="quiet" type="int" value="1" />
+    <param name="nogui" type="int" value="1" />
+</launch>
